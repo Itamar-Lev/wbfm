@@ -1,5 +1,9 @@
-"""The trace explorer must not repeat slow work: loading volumes, shading behaviors, drawing the plot, fitting bleaching."""
+"""
+The trace explorer must not repeat slow work: loading volumes, shading behaviors, drawing the plot, fitting bleaching,
+reading the config of the project.
+"""
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -10,7 +14,9 @@ from PyQt5.QtWidgets import QApplication
 from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
 from wbfm.gui.utils.utils_gui import zoom_using_viewer
 from wbfm.gui.utils.utils_gui_matplot import PlotQWidget
+from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.plotting_classes import TracePlotter
+from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
 
 @pytest.fixture
@@ -114,3 +120,22 @@ def test_traces_do_not_depend_on_other_neurons_or_change_the_tables(channel):
     pd.testing.assert_frame_equal(green, green0)
     green[('neuron_001', 'intensity_image')] *= 1 + t / 200  # New data, new result
     assert not np.allclose(y, calc(red, green))
+
+
+def test_config_of_the_project_is_read_once_for_all_traces(tmp_path):
+    """On a slow network drive, reading it for each trace stopped the GUI for 0.4 s per neuron"""
+    rng, names = np.random.default_rng(0), [f'neuron_{i:03d}' for i in range(1, 4)]
+    red, green = (pd.DataFrame({(name, c): 1000 + 50 * rng.random(20) for name in names
+                                for c in ('intensity_image', 'area', 'x', 'y')}) for _ in range(2))
+    project = ProjectData(str(tmp_path), ModularProjectConfig(None), red_traces=red, green_traces=green)
+    project.final_tracks = None
+    read_config = Mock(return_value=SimpleNamespace(absolute_subfolder=str(tmp_path / 'visualization')))
+    project.project_config = SimpleNamespace(has_valid_self_path=True, get_visualization_config=read_config)
+    for name in names:
+        _, y = project.calculate_traces('ratio', 'integration', name)
+        assert len(y) == 20 and y.notna().all()
+    read_config.assert_called_once()
+    assert project._trace_plotter.alternate_dataframe_folder == str(tmp_path / 'visualization')
+    # Without a project folder, as before
+    assert ProjectData(str(tmp_path), ModularProjectConfig(None))._alternate_dataframe_folder is None
+

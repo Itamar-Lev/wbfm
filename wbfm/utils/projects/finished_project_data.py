@@ -1202,6 +1202,18 @@ class ProjectData:
 
         return obj
 
+    @cached_property
+    def _alternate_dataframe_folder(self) -> Optional[str]:
+        """
+        Folder with the tables for experimental methods of trace calculation; see TracePlotter
+
+        Only looked up once: this reads a config file and checks paths in the project. On a slow network drive that took
+        0.4 s for each trace, which stopped the GUI while it calculated the traces of all neurons
+        """
+        if not self.project_config.has_valid_self_path:
+            return None
+        return self.project_config.get_visualization_config().absolute_subfolder
+
     def calculate_traces(self, channel_mode: str,
                          calculation_mode: str,
                          neuron_name: str,
@@ -1237,11 +1249,6 @@ class ProjectData:
         else:
             kwargs['background_per_pixel'] = self.background_per_pixel
 
-        if self.project_config.has_valid_self_path:
-            alternate_dataframe_folder = self.project_config.get_visualization_config().absolute_subfolder
-        else:
-            alternate_dataframe_folder = None
-
         self._trace_plotter = TracePlotter(
             self.red_traces,
             self.green_traces,
@@ -1251,7 +1258,7 @@ class ProjectData:
             remove_outliers=remove_outliers,
             filter_mode=filter_mode,
             bleach_correct=bleach_correct,
-            alternate_dataframe_folder=alternate_dataframe_folder,
+            alternate_dataframe_folder=self._alternate_dataframe_folder,
             single_channel=self.is_single_channel,
             nwb_dff_traces=self.nwb_dff_traces,
             **kwargs
