@@ -12,10 +12,11 @@ from typing import Callable, List, Optional, Tuple, Union
 import napari
 import numpy as np
 import pandas as pd
+import tables
 from PyQt5.QtCore import QTimer
 from PyQt5 import QtGui
 from PyQt5.QtCore import pyqtSignal, Qt, QItemSelectionModel, QSignalBlocker
-from PyQt5.QtWidgets import QComboBox, QVBoxLayout, QMessageBox, QStyledItemDelegate
+from PyQt5.QtWidgets import QComboBox, QFileDialog, QVBoxLayout, QMessageBox, QStyledItemDelegate
 from PyQt5.QtWidgets import QApplication, QWidget, QGridLayout, QTableView, QAbstractItemView, QListWidget, QLabel, QPushButton
 from PyQt5.QtCore import QEvent, QSize
 from PyQt5.QtWidgets import QAbstractButton, QScrollArea, QFrame, QSlider, QAbstractSpinBox
@@ -428,6 +429,9 @@ class NeuronNameEditor(QWidget):
     The user saves the table, or closes the GUI. Until then, there is a copy of the changed table on this computer, in
     case the GUI crashes: see unsaved_filename and offer_to_restore_unsaved_changes
 
+    The table also opens if it can't be saved, e.g. in the project of somebody else (is_writable). Then the names stay in
+    that copy from session to session, and the user can save them in another file: see save_copy_elsewhere
+
     """
 
     # Column of the suggestions -> title in the table
@@ -515,6 +519,8 @@ class NeuronNameEditor(QWidget):
         self._saved_at = None  # When the table was saved before this session
         self._time_of_own_copy = None  # If this session wrote the unsaved copy
         self.has_unsaved_changes = False
+        # False if no file of the table could be written when it was opened, e.g. in the project of somebody else
+        self.is_writable = True
         self._unsaved_copy_timer = QTimer(self)
         self._unsaved_copy_timer.setSingleShot(True)
         self._unsaved_copy_timer.setInterval(2000)
@@ -790,7 +796,13 @@ class NeuronNameEditor(QWidget):
         times = [f.stat().st_mtime for f in (Path(filename), Path(filename).with_suffix('.h5')) if f.exists()]
         self._saved_at = max(times, default=None)
         # Save initial version as .h5. If the .xlsx can't be saved, the names may only be in the .h5
-        self.has_unsaved_changes = not self.save_df_to_disk(also_save_h5=True)
+        try:
+            self.has_unsaved_changes = not self.save_df_to_disk(also_save_h5=True)
+        except (OSError, tables.exceptions.HDF5ExtError) as e:
+            # Nothing was changed yet, so nothing is lost. Later changes are kept on this computer (unsaved_filename)
+            logging.warning(f"The table of neuron names can not be saved in {filename} ({e}). If you change names, "
+                            f"they are kept on this computer, and you can save them in another file.")
+            self.is_writable = False
 
     def update_all_widgets(self):
         self.update_duplicates_list()
@@ -833,6 +845,7 @@ class NeuronNameEditor(QWidget):
             return False
 
         self.has_unsaved_changes = False
+        self.is_writable = True
         self._unsaved_copy_timer.stop()
         if self._time_of_own_copy is not None and self._time_of_own_copy == self._time_of_unsaved_copy():
             self._delete_unsaved_copy()  # Not if it is from another session, which may still have unsaved changes
@@ -875,15 +888,51 @@ class NeuronNameEditor(QWidget):
             logging.warning(f"Could not write a copy of the unsaved neuron names ({self.unsaved_filename}): {e}")
             return False
 
-    def warn_that_saving_failed(self):
+    def reason_that_saving_failed(self, error: Optional[Exception] = None) -> str:
+        """For the user. error: of save_df_to_disk, if there was one"""
+        if error is not None and not isinstance(error, PermissionError):
+            return f"The reason is: {error}"
+        if not self.is_writable:
+            return "You may not have permission to write in this project."
+        return "Is this file open in another program, e.g. Excel? Close it there, and save again."
+
+    def save_copy_elsewhere(self) -> Optional[str]:
+        """
+        Asks the user for a file and writes the table there, for names that can't be saved in the project. They are
+        still unsaved: the table of the project and the copy on this computer do not change
+
+        Returns
+        -------
+        The filename, or None if the user cancelled or the file could not be written
+        """
+        suggested = Path.home() / f'{Path(self.filename).stem}_copy.xlsx'
+        title = f"Save a copy: {self.windowTitle() or 'neuron names'}"
+        fname, _ = QFileDialog.getSaveFileName(self, title, str(suggested), "Excel files (*.xlsx)")
+        if not fname:
+            return None
+        if not fname.lower().endswith('.xlsx'):
+            fname += '.xlsx'
+        try:
+            self._dataframe_to_save().to_excel(fname, index=False)
+        except OSError as e:
+            QMessageBox.warning(self, "The copy was not saved",
+                                f"The neuron names could not be saved in\n{fname}\nThe reason is: {e}")
+            return None
+        return fname
+
+    def warn_that_saving_failed(self, error: Optional[Exception] = None):
         """If there is no main window that asks whether to close"""
-        message = f"The neuron names could not be saved in\n{self.filename}\nIs it open in another program, e.g. Excel?\n\n"
+        message = f"The neuron names could not be saved in\n{self.filename}\n{self.reason_that_saving_failed(error)}\n\n"
         if self.write_unsaved_copy():
             message += (f"They are on this computer, in\n{self.unsaved_filename}\n"
                         f"You can restore them the next time you open this table on this computer.")
         else:
             message += "They could not be saved in another file either."
-        QMessageBox.warning(self, "The neuron names were not saved", message)
+        message += "\n\nChoose Save to write them to another file."
+        choice = QMessageBox.warning(self, "The neuron names were not saved", message,
+                                     QMessageBox.Ok | QMessageBox.Save, QMessageBox.Ok)
+        if choice == QMessageBox.Save:
+            self.save_copy_elsewhere()
 
     def _time_of_unsaved_copy(self) -> Optional[int]:
         return self.unsaved_filename.stat().st_mtime_ns if self.unsaved_filename.exists() else None
@@ -964,8 +1013,9 @@ class NeuronNameEditor(QWidget):
         # With the time, to keep all of them
         declined = self.unsaved_filename.with_name(
             f'{Path(self.filename).stem}_not_restored_{copied_at:%Y-%m-%d_%H-%M-%S}.csv')
-        message = [f"The table of neuron names has changes from {copied_at:%Y-%m-%d %H:%M} that were not saved, probably "
-                   f"because the trace explorer crashed. Neurons with changes: {len({row for row, _, _ in changes})}."]
+        message = [f"The table of neuron names has changes from {copied_at:%Y-%m-%d %H:%M} that were not saved: the "
+                   f"trace explorer crashed, or the table could not be saved in the project. "
+                   f"Neurons with changes: {len({row for row, _, _ in changes})}."]
         if len(examples) > 0:
             message.append('\n'.join(examples))
         if is_saved_table_newer:

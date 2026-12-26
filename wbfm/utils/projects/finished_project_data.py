@@ -2306,16 +2306,18 @@ class ProjectData:
             from wbfm.gui.utils.utils_gui import NeuronNameEditor, overwrite_safely
             manual_neuron_name_editor = NeuronNameEditor(
                 neurons_to_id=neurons_to_id, df_suggestions=None if neuropal_subproject else self.df_suggested_ids)
+            # Also opens if the table can't be saved, e.g. in the project of somebody else: see NeuronNameEditor
             manual_neuron_name_editor.import_dataframe(df, fname)
             try:
-                # Create a backup excel file in the same folder, in case of corruption
-                overwrite_safely(add_name_suffix(fname, '_backup'), lambda name: df.to_excel(name, index=False))
+                if manual_neuron_name_editor.is_writable:
+                    # Create a backup excel file in the same folder, in case of corruption
+                    overwrite_safely(add_name_suffix(fname, '_backup'), lambda name: df.to_excel(name, index=False))
             except OSError as e:
                 self.logger.warning(f"Could not write the backup of the manual annotation file: {e}")
 
-        except (OSError, tables.exceptions.HDF5ExtError):
-            self.logger.warning(f"Could not open manual annotation file at ({fname}); "
-                                f"will not be able to save, thus this GUI will not be opened")
+        except (OSError, tables.exceptions.HDF5ExtError) as e:
+            self.logger.warning(f"Could not open manual annotation file at ({fname}), thus this GUI will not be "
+                                f"opened: {e}")
             manual_neuron_name_editor = None
 
         return manual_neuron_name_editor

@@ -382,7 +382,8 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         # Set detailed titles
         self.viewer.title = f"Trace Explorer for project: {self.dat.project_dir}"
 
-        # Open a new window with manual neuron name editing, if you have permissions in the project
+        # Open a new window with manual neuron name editing. Without permission to write in the project, the names
+        # are kept on this computer
         self.manualNeuronNameEditor = self.dat.build_neuron_editor_gui()
         if self.manualNeuronNameEditor is not None:
             update_func = lambda *args: self.update_neuron_id_strings_in_layer(*args, neuropal=False)
@@ -1064,10 +1065,12 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         else:
             dict_of_saving_callbacks = {}
 
-        if self.manualNeuronNameEditor is not None:
-            dict_of_saving_callbacks['manual_ids'] = self.manualNeuronNameEditor.save_df_to_disk
-        if self.manualNeuropalNeuronNameEditor:
-            dict_of_saving_callbacks['neuropal_ids'] = self.manualNeuropalNeuronNameEditor.save_df_to_disk
+        for name, editor in (('manual_ids', self.manualNeuronNameEditor),
+                             ('neuropal_ids', self.manualNeuropalNeuronNameEditor)):
+            # No message about a table that can't be written anyway (e.g. in the project of somebody else), unless the
+            # user changed it
+            if editor is not None and (editor.is_writable or editor.has_unsaved_changes):
+                dict_of_saving_callbacks[name] = editor.save_df_to_disk
         progress = QProgressDialog("Saving to disk, you may quit when finished", None,
                                    0, len(dict_of_saving_callbacks), self)
         progress.setWindowModality(Qt.WindowModal)
@@ -1121,6 +1124,7 @@ class NapariTraceExplorer(QtWidgets.QWidget):
         True if the user wants to quit
         """
         editors = {'manual_ids': self.manualNeuronNameEditor, 'neuropal_ids': self.manualNeuropalNeuronNameEditor}
+        unsaved_editors = [editors[name] for name in failed if name in editors]
         message = ["Not everything was saved!"]
         for name, error in failed.items():
             if name not in editors:
@@ -1128,24 +1132,30 @@ class NapariTraceExplorer(QtWidgets.QWidget):
                 continue
             editor = editors[name]
             message.append(f"The neuron names could not be saved in\n{editor.filename}")
-            if error is None or isinstance(error, PermissionError):
-                message.append("Is this file open in another program, e.g. Excel? Close it there, and save again.")
-            else:
-                message.append(f"The reason is: {error}")
+            message.append(editor.reason_that_saving_failed(error))
             if editor.write_unsaved_copy():
                 message.append(f"The names are also on this computer, in\n{editor.unsaved_filename}\n"
                                f"If you quit now, you can restore them the next time you open this project on this "
                                f"computer.")
             else:
                 message.append("They could not be saved in another file either. If you quit now, your changes are lost!")
-        if not is_closing:
-            QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message))
-            return False
-        message.append("Do you want to quit anyway?")
-        options = QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
-        choice = QtWidgets.QMessageBox.warning(self, "Not everything was saved", '\n\n'.join(message), options,
-                                               QtWidgets.QMessageBox.No)
-        return choice == QtWidgets.QMessageBox.Yes
+        box = QtWidgets.QMessageBox
+        buttons, default = (box.Yes | box.No, box.No) if is_closing else (box.Ok, box.Ok)
+        if unsaved_editors:
+            # E.g. to send them to the owner of the project
+            message.append("Choose Save to write the neuron names to another file.")
+            buttons |= box.Save
+        if is_closing:
+            message.append("Do you want to quit anyway?")
+        while True:
+            choice = box.warning(self, "Not everything was saved", '\n\n'.join(message), buttons, default)
+            if choice != box.Save:
+                return is_closing and choice == box.Yes
+            # Then the same question again
+            for editor in unsaved_editors:
+                fname = editor.save_copy_elsewhere()
+                if fname is not None:
+                    message.insert(-2 if is_closing else -1, f"A copy of the neuron names was saved in\n{fname}")
 
     def clear_current_segmentations(self):
         self.remove_layer_of_candidate_segmentation()

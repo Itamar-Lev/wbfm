@@ -445,9 +445,12 @@ class ClickableGridPlot:
         csv_fname = os.path.join(log_dir, 'selected_neurons.csv')
         
         editor_saved_successfully = False
+        error = None
         
         # Try to save via editor first
         if self.editor is not None:
+            # A table that can't be written anyway (e.g. in the project of somebody else): only if it was changed
+            warn_if_not_saved = self.editor.is_writable or self.editor.has_unsaved_changes
             try:
                 print("Saving editor annotations...")
                 editor_saved_successfully = self.editor.save_df_to_disk(also_save_h5=True)
@@ -455,13 +458,13 @@ class ClickableGridPlot:
                     print("Editor annotations saved successfully")
             except PermissionError as e:
                 print(f"Warning: Failed to save editor annotations (file may be open in another program): {e}")
-                editor_saved_successfully = False
+                editor_saved_successfully, error = False, e
             except Exception as e:
                 print(f"Warning: Failed to save editor annotations: {e}")
-                editor_saved_successfully = False
+                editor_saved_successfully, error = False, e
             finally:
-                if not editor_saved_successfully:
-                    self.editor.warn_that_saving_failed()
+                if not editor_saved_successfully and warn_if_not_saved:
+                    self.editor.warn_that_saving_failed(error)
                 # Close the editor window after saving
                 self.editor.close()
         

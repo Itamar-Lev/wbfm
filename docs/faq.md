@@ -128,6 +128,12 @@ The copies are in one folder per table; the file `saved_table.txt` in it says wh
 
 Set the environment variable `WBFM_UNSAVED_NAMES_FOLDER` to use another folder.
 
+You can also name neurons in a project that you are not allowed to write, e.g. the project of somebody else.
+The table opens, your names stay in the copy on your computer, and the GUI offers to restore them each time you open
+the project there. The message that the names could not be saved (when you save or close the GUI) has the button
+**Save**: it writes them to another file, e.g. to send them to the owner of the project. As soon as you may write in the
+project, they are saved there as usual.
+
 
 ### Other
 

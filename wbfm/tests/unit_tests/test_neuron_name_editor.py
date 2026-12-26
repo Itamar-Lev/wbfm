@@ -1,4 +1,7 @@
-"""The table of neuron names: swapping left and right, duplicates, and not losing names if the GUI crashes"""
+"""
+The table of neuron names: swapping left and right, duplicates, not losing names if the GUI crashes, and naming neurons
+in a project that can't be written
+"""
 import logging
 import os
 import sys
@@ -11,7 +14,7 @@ import pandas as pd
 import pytest
 from napari.components import ViewerModel
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QMessageBox
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
 from wbfm.gui.utils.utils_gui import NeuronNameEditor, folder_of_unsaved_names, on_close, swap_left_right
@@ -384,6 +387,16 @@ def is_open_in_excel(monkeypatch):
     monkeypatch.setattr(pd.DataFrame, 'to_excel', Mock(side_effect=PermissionError('open in Excel')))
 
 
+def is_project_of_somebody_else(monkeypatch, folder):
+    """Nothing can be written in this folder, as without permission"""
+    for name in ('to_hdf', 'to_excel'):
+        def no_permission(self, fname, *args, _write=getattr(pd.DataFrame, name), **kwargs):
+            if Path(fname).parent == Path(folder):
+                raise PermissionError(13, 'Permission denied')
+            return _write(self, fname, *args, **kwargs)
+        monkeypatch.setattr(pd.DataFrame, name, no_permission)
+
+
 def test_failed_saving_shows_a_warning(explorer, question, monkeypatch):
     editor = explorer.manualNeuronNameEditor
     type_name(editor, 1, 'AVAR')
@@ -600,3 +613,95 @@ def test_opening_the_trace_explorer_offers_to_restore(open_editor, tmp_path, mon
     assert names_of(editor) == ['AVAL', 'AVAR']
     assert set(model.layers['Manual IDs'].properties['custom_label']) == {'', 'AVAR'}  # Also in the layer
     ui.close()
+
+
+def test_table_opens_in_a_project_that_can_not_be_written(open_table, question, monkeypatch):
+    """E.g. the project of somebody else: the names are kept on this computer, from session to session"""
+    owner = open_table()
+    type_name(owner, 0, 'AVAL')
+    assert owner.save_df_to_disk() and owner.is_writable
+    folder = open_table.folder
+    saved = {f.name: f.read_bytes() for f in folder.iterdir()}
+
+    with monkeypatch.context() as m:
+        is_project_of_somebody_else(m, folder)
+        editor = open_table()
+        assert not editor.is_writable and not editor.has_unsaved_changes
+        assert names_of(editor)[0] == 'AVAL'
+        editor._unsaved_copy_timer.setInterval(20)
+        editor.offer_to_restore_unsaved_changes()
+        QTest.qWait(100)
+        assert not editor.unsaved_filename.exists()  # Nothing was changed
+        type_name(editor, 1, 'AVAR')
+        QTest.qWait(200)
+        assert editor.has_unsaved_changes and pd.read_csv(editor.unsaved_filename)['ID1'].tolist() == ['AVAL', 'AVAR']
+        with pytest.raises(PermissionError):
+            editor.save_df_to_disk()
+        question.assert_not_called()
+
+        editor = open_table()
+        assert names_of(editor)[1] != 'AVAR'
+        editor.offer_to_restore_unsaved_changes()
+        question.assert_called_once()
+        assert 'could not be saved in the project' in question.call_args[0][2]
+        assert names_of(editor)[:2] == ['AVAL', 'AVAR'] and editor.has_unsaved_changes and not editor.is_writable
+        assert {f.name: f.read_bytes() for f in folder.iterdir()} == saved
+
+    # With permission, the names are saved in the project, and nothing is offered again
+    assert editor.save_df_to_disk() and editor.is_writable and not editor.unsaved_filename.exists()
+    assert pd.read_excel(editor.filename, na_filter=False)['ID1'].tolist() == ['AVAL', 'AVAR']
+
+
+def test_no_message_about_a_table_that_can_not_be_written_and_was_not_changed(explorer, open_editor, question,
+                                                                                monkeypatch, tmp_path):
+    is_project_of_somebody_else(monkeypatch, tmp_path)
+    explorer.manualNeuronNameEditor = open_editor()
+    assert not explorer.manualNeuronNameEditor.is_writable
+    assert explorer.save_everything_to_disk()
+    question.assert_not_called()
+    assert close_window(explorer)
+    question.assert_called_once()  # Only whether to close
+
+
+def test_names_can_be_saved_in_another_file(explorer, open_editor, question, monkeypatch, tmp_path):
+    """If they can't be saved in the project: with the save button, and when closing"""
+    is_project_of_somebody_else(monkeypatch, tmp_path)
+    explorer.manualNeuronNameEditor = editor = open_editor()
+    other_file = tmp_path / 'another folder' / 'my names'
+    other_file.parent.mkdir()
+    choose_file = Mock(return_value=(str(other_file), ''))
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(choose_file))
+    type_name(editor, 1, 'RIS')
+
+    question.side_effect = [QMessageBox.Save, QMessageBox.Ok]
+    assert not explorer.save_everything_to_disk()
+    first, second = (call[0][2] for call in question.call_args_list)
+    assert 'permission' in first and 'Excel' not in first and str(editor.unsaved_filename) in first
+    assert 'quit anyway' not in second and 'was saved in' not in first
+    assert f"A copy of the neuron names was saved in\n{other_file}.xlsx" in second
+    assert pd.read_excel(f'{other_file}.xlsx', na_filter=False)['ID1'].tolist() == ['AVAL', 'RIS']
+    assert pd.read_csv(editor.unsaved_filename)['ID1'].tolist() == ['AVAL', 'RIS']  # Still not in the project
+
+    # Closing: close? Then: save in another file (the user cancels), and quit anyway
+    question.reset_mock(side_effect=True)
+    question.side_effect = [YES, QMessageBox.Save, YES]
+    choose_file.return_value = ('', '')
+    assert close_window(explorer)
+    assert question.call_count == 3
+    assert 'quit anyway' in question.call_args[0][2] and 'was saved in' not in question.call_args[0][2]
+    assert editor.unsaved_filename.exists()
+
+
+def test_copy_in_another_file_without_a_main_window(open_editor, question, monkeypatch, tmp_path):
+    """E.g. the grid plot"""
+    editor = open_editor(['AVAL', ''])
+    type_name(editor, 1, 'RIS')
+    files = iter([tmp_path / 'no such folder' / 'names.xlsx', tmp_path / 'names.xlsx'])
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', staticmethod(lambda *_, **__: (str(next(files)), '')))
+    question.return_value = QMessageBox.Save
+    editor.warn_that_saving_failed(PermissionError())
+    assert 'The copy was not saved' in question.call_args[0][1]
+    editor.warn_that_saving_failed()
+    assert question.call_count == 3 and 'Choose Save' in question.call_args[0][2]
+    assert pd.read_excel(tmp_path / 'names.xlsx', na_filter=False)['ID1'].tolist() == ['AVAL', 'RIS']
+
