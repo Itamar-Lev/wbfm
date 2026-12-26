@@ -1,6 +1,7 @@
 """The table of neuron names: swapping left and right, duplicates, and not losing names if the GUI crashes"""
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from wbfm.gui.utils.napari_trace_explorer import NapariTraceExplorer
-from wbfm.gui.utils.utils_gui import NeuronNameEditor, on_close, swap_left_right
+from wbfm.gui.utils.utils_gui import NeuronNameEditor, folder_of_unsaved_names, on_close, swap_left_right
 from wbfm.utils.projects.finished_project_data import ProjectData
 from wbfm.utils.projects.project_config_classes import ModularProjectConfig
 
@@ -138,6 +139,65 @@ def test_restore_names_after_a_crash(open_editor, question, change, expected):
     assert names_of(open_editor()) == expected
 
 
+def test_unsaved_copy_is_on_this_computer(open_editor, tmp_path, unsaved_names_folder):
+    """Not in the project: on a slow network drive, writing it there stopped the GUI for 3 s after each change"""
+    editor = open_editor(['AVAL', ''])
+    in_project = sorted(f.name for f in tmp_path.iterdir() if f.is_file())
+    type_name(editor, 1, 'AVAR')
+    QTest.qWait(200)
+    assert sorted(f.name for f in tmp_path.iterdir() if f.is_file()) == in_project
+    copy = editor.unsaved_filename
+    assert unsaved_names_folder in copy.parents and pd.read_csv(copy)['ID1'].tolist() == ['AVAL', 'AVAR']
+    assert (copy.parent / 'saved_table.txt').read_text().strip() == editor.filename
+    # Each table has its own copy, e.g. the table of another project or of the neuropal neurons
+    other = NeuronNameEditor()
+    other.filename = str(tmp_path / 'neuropal' / 'manual_annotation.xlsx')
+    assert other.unsaved_filename.name == copy.name and other.unsaved_filename.parent != copy.parent
+    other.close()
+
+
+def test_folder_of_unsaved_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'home')
+    assert folder_of_unsaved_names() == Path(os.environ['WBFM_UNSAVED_NAMES_FOLDER'])
+    for name in ('WBFM_UNSAVED_NAMES_FOLDER', 'LOCALAPPDATA', 'XDG_DATA_HOME'):
+        monkeypatch.delenv(name, raising=False)
+    last = Path('wbfm', 'unsaved_neuron_names')
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    assert folder_of_unsaved_names() == tmp_path / 'home' / '.local' / 'share' / last
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    assert folder_of_unsaved_names() == tmp_path / 'data' / last
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    assert folder_of_unsaved_names() == tmp_path / 'home' / 'Library' / 'Application Support' / last
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    assert folder_of_unsaved_names() == tmp_path / 'home' / 'AppData' / 'Local' / last
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    assert folder_of_unsaved_names() == tmp_path / 'local' / last
+
+
+@pytest.mark.parametrize('can_be_deleted', [True, False])
+def test_copy_next_to_the_table_from_an_older_version(open_editor, question, monkeypatch, can_be_deleted):
+    """Until December 2026 the copy was in the project. It is offered, unless it is of somebody else"""
+    crashed = open_editor(['AVAL', ''])
+    type_name(crashed, 1, 'AVAR')
+    crashed.write_unsaved_copy()
+    old = Path(crashed.filename).with_name(crashed.unsaved_filename.name)
+    os.replace(crashed.unsaved_filename, old)
+    unlink = Path.unlink
+
+    def no_permission(self, *args, **kwargs):
+        if self == old:
+            raise PermissionError('the project of somebody else')
+        unlink(self, *args, **kwargs)
+
+    if not can_be_deleted:
+        monkeypatch.setattr(Path, 'unlink', no_permission)
+    editor = open_editor()
+    editor.offer_to_restore_unsaved_changes()
+    assert question.called == can_be_deleted and old.exists() != can_be_deleted
+    assert names_of(editor) == (['AVAL', 'AVAR'] if can_be_deleted else ['AVAL', ''])
+    assert editor.unsaved_filename.exists() == can_be_deleted  # Still not saved
+
+
 def test_restore_other_columns_and_types(open_editor):
     crashed = open_editor(['AVAL', 'RIS'])
     crashed.model.item(0, list(crashed.df.columns).index('Certainty')).setText('2')
@@ -150,7 +210,7 @@ def test_restore_other_columns_and_types(open_editor):
     assert names_of(editor) == ['AVAL', 'RIS']
 
 
-def test_declined_names_are_kept_in_files(open_editor, question, tmp_path):
+def test_declined_names_are_kept_in_files(open_editor, question):
     open_editor(['AVAL', ''])
     question.return_value = NO
     for i, name in enumerate(['AVAR', 'RIS']):
@@ -164,7 +224,8 @@ def test_declined_names_are_kept_in_files(open_editor, question, tmp_path):
         editor.offer_to_restore_unsaved_changes()
         assert names_of(editor) == ['AVAL', '']
         assert question.call_count == i + 1
-    declined = sorted(tmp_path.glob('manual_annotation_not_restored_*.csv'))
+    declined = sorted(editor.unsaved_filename.parent.glob('manual_annotation_not_restored_*.csv'))
+    assert str(declined[-1]) in question.call_args[0][2]  # The user is told where they are
     assert [pd.read_csv(f)['ID1'].tolist() for f in declined] == [['AVAL', 'AVAR'], ['AVAL', 'RIS']]
     # It does not ask again
     open_editor().offer_to_restore_unsaved_changes()

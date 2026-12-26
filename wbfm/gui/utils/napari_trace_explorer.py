@@ -1133,8 +1133,9 @@ class NapariTraceExplorer(QtWidgets.QWidget):
             else:
                 message.append(f"The reason is: {error}")
             if editor.write_unsaved_copy():
-                message.append(f"The names are also in {editor.unsaved_filename.name}. If you quit now, you can restore "
-                               f"them the next time you open this project.")
+                message.append(f"The names are also on this computer, in\n{editor.unsaved_filename}\n"
+                               f"If you quit now, you can restore them the next time you open this project on this "
+                               f"computer.")
             else:
                 message.append("They could not be saved in another file either. If you quit now, your changes are lost!")
         if not is_closing:

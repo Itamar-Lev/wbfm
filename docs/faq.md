@@ -115,6 +115,19 @@ Do this:
 
 ```python -X utf8 /path/to/code.py```
 
+### Neuron names that were not saved
+
+The table of neuron names in the trace explorer is saved in the project when you save or close the GUI.
+Until then, a copy of your changes is kept on your computer (not in the project, which may be on a slow network drive).
+If the GUI crashes, it offers to restore the names the next time you open the project on the same computer.
+
+The copies are in one folder per table; the file `saved_table.txt` in it says which table it belongs to:
+- Windows: `%LOCALAPPDATA%\wbfm\unsaved_neuron_names`
+- Linux: `~/.local/share/wbfm/unsaved_neuron_names`
+- Mac: `~/Library/Application Support/wbfm/unsaved_neuron_names`
+
+Set the environment variable `WBFM_UNSAVED_NAMES_FOLDER` to use another folder.
+
 
 ### Other
 

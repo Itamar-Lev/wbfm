@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -394,6 +395,24 @@ class ScrollablePanel(QScrollArea):
         return super().eventFilter(watched, event)
 
 
+def folder_of_unsaved_names() -> Path:
+    """
+    Folder on this computer for the copies of unsaved neuron names; see NeuronNameEditor.unsaved_filename
+
+    Another folder can be chosen with the environment variable WBFM_UNSAVED_NAMES_FOLDER
+    """
+    folder = os.environ.get('WBFM_UNSAVED_NAMES_FOLDER')
+    if folder:
+        return Path(folder)
+    if sys.platform == 'win32':
+        base = os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local'
+    elif sys.platform == 'darwin':
+        base = Path.home() / 'Library' / 'Application Support'
+    else:
+        base = os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share'
+    return Path(base) / 'wbfm' / 'unsaved_neuron_names'
+
+
 class NeuronNameEditor(QWidget):
     """
     Opens a table GUI for editing neuron names
@@ -406,8 +425,8 @@ class NeuronNameEditor(QWidget):
     If there are suggested IDs, they are shown next to the manual IDs. They are read-only and never saved: only the
     table has these columns, not the dataframe (self.df)
 
-    The user saves the table, or closes the GUI. Until then, there is a copy of the changed table next to the file, in case
-    the GUI crashes: see offer_to_restore_unsaved_changes
+    The user saves the table, or closes the GUI. Until then, there is a copy of the changed table on this computer, in
+    case the GUI crashes: see unsaved_filename and offer_to_restore_unsaved_changes
 
     """
 
@@ -822,9 +841,16 @@ class NeuronNameEditor(QWidget):
 
     @property
     def unsaved_filename(self) -> Path:
-        """Copy of the table, only while there are unsaved changes. Must not be a name that is loaded with the project"""
+        """
+        Copy of the table, only while there are unsaved changes
+
+        On this computer (see folder_of_unsaved_names), in a folder for this table, and not next to the table: if the
+        project is on a slow network drive, writing the copy there stopped the GUI for 3 s after each change
+        """
         fname = Path(self.filename)
-        return fname.with_name(f'{fname.stem}_unsaved.csv')
+        table = os.path.normcase(os.path.abspath(fname))
+        folder = folder_of_unsaved_names() / hashlib.sha1(table.encode('utf-8')).hexdigest()[:12]
+        return folder / f'{fname.stem}_unsaved.csv'
 
     def _remember_unsaved_changes(self, *_):
         self.has_unsaved_changes = True
@@ -836,9 +862,14 @@ class NeuronNameEditor(QWidget):
         """Written to a temporary file first, so that a crash does not destroy the last copy. Returns if it worked"""
         temporary = self.unsaved_filename.with_suffix('.tmp')
         try:
+            temporary.parent.mkdir(parents=True, exist_ok=True)
             self._dataframe_to_save().astype(str).to_csv(temporary, index=False)
             os.replace(temporary, self.unsaved_filename)
             self._time_of_own_copy = self._time_of_unsaved_copy()
+            # The name of the folder does not say which table this is
+            table = temporary.with_name('saved_table.txt')
+            if not table.exists():
+                table.write_text(f'{self.filename}\n', encoding='utf-8')
             return True
         except OSError as e:
             logging.warning(f"Could not write a copy of the unsaved neuron names ({self.unsaved_filename}): {e}")
@@ -848,7 +879,8 @@ class NeuronNameEditor(QWidget):
         """If there is no main window that asks whether to close"""
         message = f"The neuron names could not be saved in\n{self.filename}\nIs it open in another program, e.g. Excel?\n\n"
         if self.write_unsaved_copy():
-            message += f"They are in {self.unsaved_filename.name}. You can restore them the next time you open this table."
+            message += (f"They are on this computer, in\n{self.unsaved_filename}\n"
+                        f"You can restore them the next time you open this table on this computer.")
         else:
             message += "They could not be saved in another file either."
         QMessageBox.warning(self, "The neuron names were not saved", message)
@@ -861,6 +893,25 @@ class NeuronNameEditor(QWidget):
             self.unsaved_filename.unlink(missing_ok=True)
         except OSError as e:
             logging.warning(f"Could not delete {self.unsaved_filename}: {e}")
+
+    def _move_unsaved_copy_from_the_project(self):
+        """
+        Until December 2026 the copy was written next to the table. If a session of that version left one, it is moved
+        to this computer, so that it is offered. Not if it can't be deleted there: then it is of somebody else, who can
+        write in the project and is offered it there. This function can be removed when that version is not used anymore
+        """
+        old, new = Path(self.filename).with_name(self.unsaved_filename.name), self.unsaved_filename
+        try:
+            if new.exists() or not old.exists():
+                return
+            new.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(old, new)  # With its time, which the user sees and which is compared to the saved table
+            try:
+                old.unlink()
+            except OSError:
+                new.unlink()
+        except OSError as e:
+            logging.warning(f"Could not move the unsaved neuron names ({old}) to this computer: {e}")
 
     def find_unsaved_changes(self) -> Optional[List[Tuple[int, int, str]]]:
         """
@@ -886,6 +937,8 @@ class NeuronNameEditor(QWidget):
 
     def offer_to_restore_unsaved_changes(self):
         """If the GUI crashed in an earlier session, or could not save, ask the user if the changes should be used"""
+        if self.filename is not None:
+            self._move_unsaved_copy_from_the_project()
         changes = self.find_unsaved_changes()
         if changes is not None:
             copied_at = self.unsaved_filename.stat().st_mtime
@@ -920,8 +973,8 @@ class NeuronNameEditor(QWidget):
             message.append(f"Careful: the saved table was changed later ({saved_at:%Y-%m-%d %H:%M}). "
                            f"If a neuron has different names, restoring uses the older one.")
         message += ["Do you want to restore them?",
-                    f"If somebody else has this project open right now, choose No: these are their changes.\n"
-                    f"If you choose No, they are kept in {declined.name}."]
+                    f"If you have this table open in another window right now, choose No: these are its changes.\n"
+                    f"If you choose No, they are kept on this computer, in\n{declined}"]
         choice = QMessageBox.question(self, self.windowTitle() or "Unsaved neuron names", '\n\n'.join(message),
                                       QMessageBox.Yes | QMessageBox.No,
                                       QMessageBox.No if is_saved_table_newer else QMessageBox.Yes)
